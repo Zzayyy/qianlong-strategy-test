@@ -283,7 +283,7 @@ def _rows_of_type(excel_path, type_tag, want_types=None):
 
 
 def _table_col_value(excel_path, col):
-    """读表里第一行 normal 的某一列值，用于检测"表比参数旧"。
+    """读表里第一行 normal 的某一列值（业务流"以表为准"取合约/交易所用）。
 
     返回 None 表示读不到（表不存在/没这列/没 normal 行）。
     """
@@ -482,6 +482,41 @@ def _flow_codes(args):
     }
 
 
+def _table_codes(excel_path):
+    """读表里【实际写进去的】行情参数（业务流"以表为准"时用）。
+
+    只取这两项，因为其余字段 modify/remove 表本来就不用：
+      · 合约代码 -> Entrust_ContractCode（create/modify 的 7 处 code 同源）
+      · 交易所   -> Entrust_ExchangeNum（所有块统一口径）
+    读不到的键为 None。
+    """
+    ex = _table_col_value(excel_path, "Entrust_ExchangeNum")
+    try:
+        ex = int(ex) if ex not in (None, "") else None
+    except (TypeError, ValueError):
+        ex = None
+    return {"contract": _table_contract_code(excel_path), "exchange": ex}
+
+
+def _flow_baseline_codes(args):
+    """业务流实际要发的行情参数：**以 create.xlsx 为准**，命令行只作兜底。
+
+    ★ 口径（2026-11-27 用户要求）：业务流按表里的字段发 —— 表里写的是
+      9008147 就发 9008147，不要因为 GUI/命令行填了别的合约就把这张表重生成掉。
+    ★ 但 modify/remove 每轮都要现生成，必须沿用【同一套】代码，否则会变成
+      create 发 A 合约、modify 发 B 合约（同一组业务流两种口径）。
+      所以统一从 create.xlsx 取值，再传给 make_excel。
+    ★ 表不存在/读不到时，才回落到 --contract-code / --exchange。
+    """
+    codes = _flow_codes(args)
+    table = _table_codes(os.path.join(BASE_DIR, "data", "create.xlsx"))
+    if table["contract"]:
+        codes["contract"] = table["contract"]
+    if table["exchange"]:
+        codes["exchange"] = table["exchange"]
+    return codes
+
+
 def gen_table(interface, count, ref_map="", timeout=900, codes=None):
     """调 make_excel.py 生成/重生成一张表。
 
@@ -541,47 +576,25 @@ def ensure_create_table(args, log):
     create 的 Ref 是自生成的（__REF{i}__ 当天展开），不依赖 refs.json，
     所以它的表【只需生成一次】；modify/remove 才要每轮按新 refs 重生成。
 
-    ★ 但行情代码（--contract-code）是【写死在表里的字面量】：
-      只判行数会漏掉"表是旧的、用的还是上一天的合约"这种情况 ——
-      实测踩过：表有 10000 行就直接放行，结果 create 发出去的合约
-      与 modify 不是同一个（用户在 GUI 改了代码也不生效）。
-      所以这里同时核对表里的合约代码，不一致就重新生成。
-
-    ★ ExchangeNum（--exchange）同理是字面量：只换交易所不重生成的话，
-      create 还是旧口径，而 modify/remove 每轮重生成已是新口径 ——
-      同一组业务流里两种口径混着发。这里一并核对。
+    ★ 口径：**以表为准**（2026-11-27 用户要求）。
+      create/modify/remove 发什么合约、什么 ExchangeNum，全部看 create.xlsx
+      里已经写好的字面量（见 _flow_baseline_codes）。--contract-code / --exchange
+      只在【表不存在或行数不够、必须重建】时作为生成参数，
+      不会因为"和表里不一致"就把用户这张表覆盖掉。
     """
     excel = os.path.join(BASE_DIR, "data", "create.xlsx")
     n = len(_rows_of_type(excel, "normal", {"normal"}))
-    _fc = _flow_codes(args)
-    want = _fc.get("contract") or ""
-    have = _table_contract_code(excel) if want else None
-    stale = False
-    if want and have and have != want:
-        log("create.xlsx 里的合约是 %s，与本次 --contract-code %s 不一致 —— 重新生成"
-            % (have, want))
-        stale = True
-    want_ex = _fc.get("exchange") or 0
-    have_ex = _table_col_value(excel, "Entrust_ExchangeNum") if want_ex else None
-    if want_ex and have_ex not in (None, ""):
-        try:
-            same_ex = int(have_ex) == int(want_ex)
-        except (TypeError, ValueError):
-            same_ex = False
-        if not same_ex:
-            log("create.xlsx 里的 Entrust_ExchangeNum 是 %s，与本次 --exchange %d "
-                "不一致 —— 重新生成" % (have_ex, want_ex))
-            stale = True
-    if not stale:
-        if n >= args.batch:
-            log("create.xlsx 已有 %d 行 normal（>= 每轮 %d），无需重新生成"
-                % (n, args.batch))
-            return True
-        log("create.xlsx 只有 %d 行 normal，少于每轮 %d —— 自动生成 --bulk-normal %d"
-            % (n, args.batch, args.batch))
+    codes = _flow_baseline_codes(args)
+    if n >= args.batch:
+        log("create.xlsx 已有 %d 行 normal（>= 每轮 %d），按表里的字段发送"
+            "（合约=%s ExchangeNum=%s），不重新生成"
+            % (n, args.batch, codes.get("contract") or "?", codes.get("exchange") or "?"))
+        return True
+    log("create.xlsx 只有 %d 行 normal，少于每轮 %d —— 自动生成 --bulk-normal %d"
+        % (n, args.batch, max(n, args.batch)))
     # 重新生成时按 max(现有行数, 每轮条数) 生成：
     # 不能只用 args.batch，否则会把 1 万行的表缩成几十行（用户还得再生成一次）。
-    ok, msg, _ = gen_table("create", max(n, args.batch), codes=_flow_codes(args))
+    ok, msg, _ = gen_table("create", max(n, args.batch), codes=codes)
     log("  生成 create.xlsx: %s%s" % ("OK" if ok else "失败", "" if ok else " " + msg))
     return ok
 
@@ -602,6 +615,9 @@ def run_flow_cycle(args, round_no, cycle_dir, refs_path, log, on_step=None):
       所以每轮必须拿【本轮 create 刚回包的真实单号】重新回填 modify/remove，
       跨天或换号段时也不会错。
 
+    ★ 重生成时用 _flow_baseline_codes(args)：合约/交易所都取自 create.xlsx，
+      保证一组业务流里三个阶段发的是【同一套】行情代码。
+
     ★ --mid-gap（停顿）：
       在 modify 发完之后、remove 发之前停 N 秒。用于"改单后放一会儿再删单"
       这类时序场景。停顿计入本组耗时（和 --gap 一样）。
@@ -609,6 +625,7 @@ def run_flow_cycle(args, round_no, cycle_dir, refs_path, log, on_step=None):
       之间是真的静默 N 秒（生成 remove 表是本地动作，另计）。
     """
     os.makedirs(cycle_dir, exist_ok=True)
+    codes = _flow_baseline_codes(args)   # 以 create.xlsx 为准
 
     def emit(stage, stats, t0):
         if on_step:
@@ -638,7 +655,7 @@ def run_flow_cycle(args, round_no, cycle_dir, refs_path, log, on_step=None):
 
     t0 = time.time()
     ok, msg, _ = gen_table("modify", args.batch, ref_map=refs_path,
-                           codes=_flow_codes(args))
+                           codes=codes)
     log("  生成 modify 表: %s（%.1fs）%s"
         % ("OK" if ok else "失败", time.time() - t0, "" if ok else " " + msg))
     if not ok:
@@ -663,7 +680,7 @@ def run_flow_cycle(args, round_no, cycle_dir, refs_path, log, on_step=None):
     # ---- 3) remove：同一批单号，删掉（删干净下一轮 create 才能重建同名号）----
     t0 = time.time()
     ok, msg, _ = gen_table("remove", args.batch, ref_map=refs_path,
-                           codes=_flow_codes(args))
+                           codes=codes)
     log("  生成 remove 表: %s（%.1fs）%s"
         % ("OK" if ok else "失败", time.time() - t0, "" if ok else " " + msg))
     if not ok:
@@ -795,15 +812,16 @@ def main():
     ap.add_argument("--round-timeout", type=float, default=600.0,
                     help="单轮最长秒数，防卡死（默认 600）")
     ap.add_argument("--soak-out", default="", help="输出根目录（默认 out/soak）")
-    # 行情代码（每天在变）：业务流每轮重生成 modify/remove 表时要沿用同一套代码
+    # 行情代码（每天在变）：业务流以 create.xlsx 为准，这两个参数只作兜底
     ap.add_argument("--contract-code", default="",
-                    help="行情合约代码：业务流重生成 modify/remove 表时传给 make_excel。"
-                         "留空则用 make_excel 自己的默认值/环境变量")
+                    help="行情合约代码（兜底值）。★ 业务流以 create.xlsx 里的 "
+                         "Entrust_ContractCode 为准；本参数只在表不存在或行数不足、"
+                         "必须重新生成时才生效，不会因为跟表不一致就覆盖掉表")
     ap.add_argument("--target-stock-code", default="",
-                    help="止盈止损标的代码：同上，传给 make_excel")
+                    help="止盈止损标的代码：同上，传给 make_excel（兜底值）")
     ap.add_argument("--exchange", type=int, default=0, choices=(0, 1, 2),
-                    help="交易所编号 1=沪 2=深：业务流重生成 create/modify 表时传给 "
-                         "make_excel，统一改写【所有块】的 ExchangeNum。"
+                    help="交易所编号 1=沪 2=深（兜底值）。★ 业务流以 create.xlsx 里的 "
+                         "Entrust_ExchangeNum 为准，本参数只在表缺失/行数不足重生成时生效。"
                          "0=不覆盖（用 _common.DEFAULT_EXCHANGE_NUM，当前 1=沪）。"
                          "★ 只在 --flow 下有效 —— 单接口模式不会重生成表。")
 
@@ -972,12 +990,19 @@ def main():
             log("⚠ 该类型没有可轮换的行（--rotate 失效，将每轮发同一批）")
     if args.passthrough:
         log("透传 send_test.py 参数: %s" % " ".join(args.passthrough))
-    _fc = _flow_codes(args)
-    if args.flow and (_fc["contract"] or _fc["target"] or _fc["exchange"]):
-        log("重生成表时沿用的参数: 合约=%s  止盈止损标的=%s  ExchangeNum=%s"
+    _fc = _flow_baseline_codes(args) if args.flow else _flow_codes(args)
+    if args.flow:
+        _cli = _flow_codes(args)
+        log("业务流以 create.xlsx 为准: 合约=%s  止盈止损标的=%s  ExchangeNum=%s"
+            "（重生成的 modify/remove 表沿用它）"
             % (_fc["contract"] or "（make_excel 默认）",
                _fc["target"] or "（make_excel 默认）",
                _fc["exchange"] or "（make_excel 默认）"))
+        if ((_cli["contract"] and _cli["contract"] != _fc["contract"])
+                or (_cli["exchange"] and _cli["exchange"] != _fc["exchange"])):
+            log("  注: 命令行/GUI 的 合约=%s ExchangeNum=%s 与表里不同，"
+                "已按表为准忽略（仅表缺失/行数不足重建时才会用到）"
+                % (_cli["contract"] or "（空）", _cli["exchange"] or "（空）"))
     if args.exchange and not args.flow:
         log("⚠ --exchange %d 在单接口模式下不生效：该模式不重生成表，"
             "请在「生成压测数据」里改交易所" % args.exchange)
@@ -1264,6 +1289,8 @@ def main():
         log("收到中断信号，提前结束...")
     finally:
         elapsed = time.time() - start_ts
+        # 业务流以表为准，汇总里要记【实际生效】的那套，而不是命令行传的
+        _eff = _flow_baseline_codes(args) if args.flow else _flow_codes(args)
         summary = {
             "mode_flow": bool(args.flow),
             "flow_stages": list(FLOW_STAGES) if args.flow else None,
@@ -1277,8 +1304,9 @@ def main():
             "rounds_planned": args.rounds if by_rounds else None,
             "hours_planned": None if by_rounds else args.hours,
             "batch": args.batch,
-            "exchange": args.exchange or None,
-            "contract_code": getattr(args, "contract_code", "") or None,
+            "exchange": _eff["exchange"] or None,
+            "contract_code": _eff["contract"] or None,
+            "codes_source": ("create.xlsx" if args.flow else "命令行/默认"),
             "clean_mode": args.clean,
             "rotate": bool(args.rotate),
             # ---- 本轮实际生效的判据（事后复盘必须知道"用什么判的"）----

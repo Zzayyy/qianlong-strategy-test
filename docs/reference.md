@@ -70,8 +70,9 @@
 > 优先级：命令行 `--contract-code` > 环境变量 `ST_CONTRACT_CODE` >
 > `interfaces/_common.py` 的 `DEFAULT_CONTRACT_CODE`。
 > ⚠ 表里存的是**字面量**（不是 token），所以**换代码后必须重新生成表**才生效。
-> 业务流模式下 soak 每轮都会重生成 `modify`/`remove` 表，会带上
-> `--contract-code` 一起传下去，不会把代码换回默认值。
+> 业务流模式下 soak 每轮都会重生成 `modify`/`remove` 表，其合约/交易所
+> **取自 `create.xlsx` 里已有的字面量**（以表为准），所以三个阶段不会用两套口径，
+> 也不会因为你改了 GUI/命令行的代码就把这张表重生成掉。
 
 用法与数据规则见 [guide.md](guide.md) 第 6 节。
 
@@ -165,8 +166,9 @@ python send_test.py --host 192.168.1.137 --db 0 --assign-id 1 --type normal --ma
 | `--keep-round-stats` | 关 | 保留每轮 stats（默认只留异常轮） |
 | `--round-timeout` | 600 | 单轮最长秒数，防卡死 |
 | `--soak-out` | `out/soak` | 输出根目录 |
-| `--contract-code` | 空 | **行情合约代码**。业务流每轮重生成 `modify`/`remove` 表时传给 `make_excel.py`，避免把表悄悄换回默认合约。留空 = 用 `make_excel` 的默认值/环境变量 |
-| `--target-stock-code` | 空 | 止盈止损**标的代码**，同上传给 `make_excel` |
+| `--contract-code` | 空 | **行情合约代码**（兜底值）。★业务流**以 `data/create.xlsx` 里的 `Entrust_ContractCode` 为准**：`create`/每轮重生成的 `modify`/`remove` 都用表里这个值发；本参数只在表不存在或行数不足、必须重新生成时才生效，不会因为跟表不一致就覆盖表 |
+| `--target-stock-code` | 空 | 止盈止损**标的代码**，同上传给 `make_excel`（兜底值） |
+| `--exchange` | 0 | 交易所 1=沪 2=深（兜底值）。★业务流同样**以表里的 `Entrust_ExchangeNum` 为准**，本参数只在表缺失/行数不足重生成时生效；单接口模式不重生成表，传了无效 |
 
 ### 判据参数（0 / 负值 = 不判）
 

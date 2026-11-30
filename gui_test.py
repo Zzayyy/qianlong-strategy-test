@@ -926,8 +926,8 @@ class MainWindow(QWidget):
             "  CondLoss / CondTargetLoss / CondProfit / CondTargetProfit\n\n"
             "1 = 沪（现场 SH 列表 1001xxxx 全部是 1）  2 = 深\n\n"
             "★ 表里存的是字面量：改完必须重新生成表才生效。\n"
-            "★ 业务流模式（create→modify→remove）会把本值一路传给 soak，\n"
-            "  每轮重生成的 modify 表也用它。\n"
+            "★ 业务流模式（create→modify→remove）以 create.xlsx 里的\n"
+            "  Entrust_ExchangeNum 为准：没重新生成表时，本框不会覆盖表里的值。\n"
             "★ CODE 列表模式下同样生效（覆盖 csv 的 exchange 列）。")
         self.guard.install(self.combo_exchange)
 
@@ -2191,14 +2191,13 @@ class MainWindow(QWidget):
         else:
             a += ["--hours", "%g" % self.spin_soak_hours.value()]
         a += ["--batch", str(self.spin_soak_batch.value())]
-        # 行情代码：业务流每轮要重生成 modify/remove 表，必须沿用同一套代码，
-        # 否则会把生成好的表悄悄换回默认合约。
+        # 行情代码：业务流【以 create.xlsx 为准】，这两个只是兜底值
+        # （表不存在/行数不足、必须重生成时才用到）。
         if self.edit_contract_code.text().strip():
             a += ["--contract-code", self.edit_contract_code.text().strip()]
         if self.edit_target_code.text().strip():
             a += ["--target-stock-code", self.edit_target_code.text().strip()]
-        # 交易所：业务流每轮重生成 create/modify 表时统一所有块的 ExchangeNum，
-        # 不传的话 soak 会用 _common 的默认值，可能与本面板选的不一致。
+        # 交易所：同上，业务流以表里的 Entrust_ExchangeNum 为准，本值仅兜底。
         a += ["--exchange", str(self.combo_exchange.currentData() or 1)]
         a += ["--gap", "%g" % self.spin_soak_gap.value()]
         # 业务流中场停顿（create→modify→停N秒→remove）：
