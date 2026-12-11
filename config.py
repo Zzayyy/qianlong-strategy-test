@@ -38,6 +38,9 @@ DEFAULTS = {
         "max": "0",
         "rate": "0",
         "wait": "5.0",
+        # 分批发送：每 chunk 条发完停顿 chunk_gap 秒（0=不分批）
+        "chunk": "0",
+        "chunk_gap": "0.0",
         "interface": "create",
         "type": "normal",
     },

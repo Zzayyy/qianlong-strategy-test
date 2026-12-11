@@ -294,6 +294,11 @@ python -c "import pwd_encode as p; print(p.decode_pwd('<密文>','010100011300')
 >
 > 业务流模式每轮都会重生成 `modify`/`remove` 表，soak 会把这两个代码
 > **一起传下去**，所以不会把表悄悄换回默认合约。
+>
+> **表里每行合约不同（多合约）也支持**：soak 会给 modify 表加
+> `--codes-from data/create.xlsx`，按账号把 create 那张单的整行
+> `*ContractCode` / `*StockCode` / `*ExchangeNum` 逐行抄过去
+> （不再压成第一行那个值）；`remove` 报文不带合约，无需处理。
 
 ### 类型
 
@@ -609,12 +614,17 @@ python soak_test.py --assign-id 94 --flow --batch 10000 --hours 8 \
 
 ```
 ① create  发 batch 条  ── 从回包抓真实单号 -> out/soak/<组>/refs.json
-② 生成 modify 表          make_excel --interface modify --bulk-normal N --ref-map <refs.json>
+② 生成 modify 表          make_excel --interface modify --bulk-normal N \
+                            --ref-map <refs.json> --codes-from data/create.xlsx
 ③ modify  发 batch 条     引用第 ① 步真实存在的单号
-④ 生成 remove 表          同样用 refs.json
+④ 生成 remove 表          同样用 refs.json（remove 不带合约，无需 --codes-from）
 ⑤ remove  发 batch 条     把第 ① 步造的单删掉
    └─ 删干净了，下一组 create 才能重新造出同样的号（否则 ref already inserted）
 ```
+
+> `--codes-from` 让 modify 的合约/交易所**按账号逐行**跟 create 那张单一致。
+> 如果 create.xlsx 是单一合约，它等价于原来的 `--contract-code`；
+> 多合约表则必须靠它，否则 modify 会把整批单改到第一行那个合约上。
 
 所以：**必须按 create→modify→remove 的顺序**，不能跳步。任一步失败就中止本组、
 直接进下一组（组与组独立），并在日志里说明原因。

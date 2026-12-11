@@ -56,6 +56,10 @@
   python soak_test.py --assign-id 10 --interface account --type normal \
       --rounds 3 --batch 100 --force-live
 
+  # 跑完顺手清空目标流 ST-<id> 里的数据（XTRIM 0，保留流和消费组）
+  python soak_test.py --assign-id 10 --interface account --type normal \
+      --rounds 3 --batch 100 --clean-target
+
   # 业务流模式（一组 = create→modify→remove）；--mid-gap 在 modify 后插一段停顿
   python soak_test.py --assign-id 10 --flow --type normal \
       --rounds 5 --batch 100 --mid-gap 10
@@ -232,6 +236,22 @@ class StreamProbe:
             self._reset()
             return False
 
+    def trim(self, stream=None):
+        """清空目标流里的数据（XTRIM MAXLEN 0），保留流本身和消费组。
+
+        ★ 为什么用 XTRIM 而不是 DEL：
+          DEL 会连消费组 user_group 一起删掉，平台下次 XREADGROUP 直接
+          NOGROUP，可能再也不会自己建回来。XTRIM 只删条目，组还在，
+          平台继续读也不会报错（只是 lag 归零）。
+        """
+        stream = stream or self.stream
+        try:
+            self._c().cmd("XTRIM", stream, "MAXLEN", "0")
+            return True
+        except Exception:
+            self._reset()
+            return False
+
 
 # ==================== 用例轮换 ====================
 def _rows_of_type(excel_path, type_tag, want_types=None):
@@ -329,6 +349,53 @@ def _table_contract_code(excel_path, col="Entrust_ContractCode"):
     return None if v is None else str(v).strip()
 
 
+def _table_col_values(excel_path, col):
+    """读表里 normal 行该列的全部【去重值】（按首次出现顺序）。
+
+    只为日志/自检服务：业务流的表可能是多合约（每行不同 code），
+    只说"合约=第一行那个"会误导。
+    """
+    try:
+        from openpyxl import load_workbook
+        wb = load_workbook(excel_path, read_only=True, data_only=True)
+        try:
+            ws = wb.active
+            it = ws.iter_rows(values_only=True)
+            try:
+                header = next(it)
+            except StopIteration:
+                return []
+            import re as _re
+            keys = []
+            for h in header:
+                m = _re.search(r"\(([A-Za-z_][A-Za-z0-9_]*)\)", str(h))
+                keys.append(m.group(1) if m else str(h).strip())
+            if col not in keys:
+                return []
+            ci = keys.index(col)
+            ti = keys.index("case_type") if "case_type" in keys else None
+            seen, out = set(), []
+            for raw in it:
+                if raw is None or ci >= len(raw):
+                    continue
+                if ti is not None and ti < len(raw):
+                    t = str(raw[ti]).strip().lower()
+                    if t and t != "normal":
+                        continue
+                v = raw[ci]
+                if v in (None, ""):
+                    continue
+                s = str(v).strip()
+                if s not in seen:
+                    seen.add(s)
+                    out.append(s)
+            return out
+        finally:
+            wb.close()
+    except Exception:
+        return []
+
+
 def _cases_spec(offset, batch, total):
     """按【数据行号】生成 --cases 规格（1 起始，末尾回绕）。
 
@@ -384,8 +451,12 @@ def run_send(args, round_dir, interface, label, cases_spec=None, extra=None):
       "SAFETY_GATE" / "NO_CASES" / "单轮超时 ..." / "未生成 stats ..."
     """
     os.makedirs(round_dir, exist_ok=True)
+    # 分批停顿是「直接发送」的参数；soak 有自己的轮间隔 --gap，默认不继承
+    # 界面上的分批设置（否则每轮内部还要停，节奏全变）。确实要每轮内分批，
+    # 就在透传参数里显式写 --chunk-size / --chunk-gap。
+    chunk_args = [] if "--chunk-size" in args.passthrough else ["--chunk-size", "0"]
     # soak 的强制参数放在透传参数之后，确保覆盖（--max / --stats-out）
-    cmd = [sys.executable, SEND_TEST] + list(args.passthrough) + [
+    cmd = [sys.executable, SEND_TEST] + list(args.passthrough) + chunk_args + [
         "--interface", interface,
         "--max", str(args.batch),
         "--stats-out", round_dir,
@@ -505,7 +576,9 @@ def _flow_baseline_codes(args):
       9008147 就发 9008147，不要因为 GUI/命令行填了别的合约就把这张表重生成掉。
     ★ 但 modify/remove 每轮都要现生成，必须沿用【同一套】代码，否则会变成
       create 发 A 合约、modify 发 B 合约（同一组业务流两种口径）。
-      所以统一从 create.xlsx 取值，再传给 make_excel。
+    ★ 表里每行合约可能不同（多合约）：真正逐行对齐靠 gen_table 的
+      --codes-from create.xlsx（按账号继承整行 code 列）；这里返回的只是
+      第一行值和兜底值，用于表缺失/未命中的行。
     ★ 表不存在/读不到时，才回落到 --contract-code / --exchange。
     """
     codes = _flow_codes(args)
@@ -517,7 +590,8 @@ def _flow_baseline_codes(args):
     return codes
 
 
-def gen_table(interface, count, ref_map="", timeout=900, codes=None):
+def gen_table(interface, count, ref_map="", timeout=900, codes=None,
+              codes_from=""):
     """调 make_excel.py 生成/重生成一张表。
 
     返回 (ok, msg, actual_path)。actual_path 为实际写入的表 ——
@@ -528,11 +602,17 @@ def gen_table(interface, count, ref_map="", timeout=900, codes=None):
       ★ 业务流每轮都要重生成 modify/remove 表，必须把行情代码与交易所
         一起传下去，否则会把用户生成好的表【悄悄换成默认值】——
         发出去的合约/ExchangeNum 就变了。
+    codes_from: 源表路径（通常 data/create.xlsx）
+      ★ 多合约表：create.xlsx 里每行合约可以不同，modify/remove 重生成时
+        必须【逐行】沿用（按账号匹配），否则 modify 会把整批单改成同一个合约，
+        与 create 造出来的单对不上。有它时 codes["contract"] 只作兜底。
     """
     cmd = [sys.executable, MAKE_EXCEL, "--interface", interface,
            "--bulk-normal", str(count)]
     if ref_map:
         cmd += ["--ref-map", ref_map]
+    if codes_from:
+        cmd += ["--codes-from", codes_from]
     codes = codes or {}
     if codes.get("contract"):
         cmd += ["--contract-code", codes["contract"]]
@@ -567,6 +647,10 @@ def gen_table(interface, count, ref_map="", timeout=900, codes=None):
             return False, "ref 回填失败（全部没命中，发出去会 ref not exist）：%s" % tail, ""
         if "[WARN]" in out and "账号未在 refs 映射里" in out:
             return False, "ref 回填部分未命中：%s" % tail, ""
+    # 多合约表：有行没在 create.xlsx 里找到账号 -> 合约会退化成默认值，
+    # 与 create 造的单对不上，不能继续发。
+    if codes_from and "[WARN]" in out and "仍用生成的默认 code" in out:
+        return False, "modify 表部分行没在 create.xlsx 找到账号（合约会错位）：%s" % tail, ""
     return True, tail, os.path.join(BASE_DIR, "data", "%s.xlsx" % interface)
 
 
@@ -581,14 +665,19 @@ def ensure_create_table(args, log):
       里已经写好的字面量（见 _flow_baseline_codes）。--contract-code / --exchange
       只在【表不存在或行数不够、必须重建】时作为生成参数，
       不会因为"和表里不一致"就把用户这张表覆盖掉。
+    ★ 多合约表：表里每行合约可以不同，modify 重生成时按账号逐行沿用
+      （make_excel --codes-from），不会被压成第一行那个值。
     """
     excel = os.path.join(BASE_DIR, "data", "create.xlsx")
     n = len(_rows_of_type(excel, "normal", {"normal"}))
     codes = _flow_baseline_codes(args)
     if n >= args.batch:
+        nc = len(_table_col_values(excel, "Entrust_ContractCode"))
         log("create.xlsx 已有 %d 行 normal（>= 每轮 %d），按表里的字段发送"
-            "（合约=%s ExchangeNum=%s），不重新生成"
-            % (n, args.batch, codes.get("contract") or "?", codes.get("exchange") or "?"))
+            "（合约=%s%s ExchangeNum=%s），不重新生成"
+            % (n, args.batch, codes.get("contract") or "?",
+               (" 等 %d 个合约（逐行按表）" % nc) if nc > 1 else "",
+               codes.get("exchange") or "?"))
         return True
     log("create.xlsx 只有 %d 行 normal，少于每轮 %d —— 自动生成 --bulk-normal %d"
         % (n, args.batch, max(n, args.batch)))
@@ -615,8 +704,9 @@ def run_flow_cycle(args, round_no, cycle_dir, refs_path, log, on_step=None):
       所以每轮必须拿【本轮 create 刚回包的真实单号】重新回填 modify/remove，
       跨天或换号段时也不会错。
 
-    ★ 重生成时用 _flow_baseline_codes(args)：合约/交易所都取自 create.xlsx，
-      保证一组业务流里三个阶段发的是【同一套】行情代码。
+    ★ 重生成时用 _flow_baseline_codes(args) + --codes-from create.xlsx：
+      合约/交易所都取自 create.xlsx，且【逐行按账号】沿用；
+      保证一组业务流里三个阶段发的是同一套行情代码（多合约表也不会错位）。
 
     ★ --mid-gap（停顿）：
       在 modify 发完之后、remove 发之前停 N 秒。用于"改单后放一会儿再删单"
@@ -625,7 +715,11 @@ def run_flow_cycle(args, round_no, cycle_dir, refs_path, log, on_step=None):
       之间是真的静默 N 秒（生成 remove 表是本地动作，另计）。
     """
     os.makedirs(cycle_dir, exist_ok=True)
-    codes = _flow_baseline_codes(args)   # 以 create.xlsx 为准
+    codes = _flow_baseline_codes(args)   # 以 create.xlsx 为准（兜底值）
+    # ★ 多合约表：modify 表要按账号逐行沿用 create.xlsx 里那张单的合约/交易所，
+    #   不能只用一个 --contract-code 把整批压成同一个合约。
+    create_xlsx = os.path.join(BASE_DIR, "data", "create.xlsx")
+    codes_from = create_xlsx if os.path.exists(create_xlsx) else ""
 
     def emit(stage, stats, t0):
         if on_step:
@@ -655,7 +749,7 @@ def run_flow_cycle(args, round_no, cycle_dir, refs_path, log, on_step=None):
 
     t0 = time.time()
     ok, msg, _ = gen_table("modify", args.batch, ref_map=refs_path,
-                           codes=codes)
+                           codes=codes, codes_from=codes_from)
     log("  生成 modify 表: %s（%.1fs）%s"
         % ("OK" if ok else "失败", time.time() - t0, "" if ok else " " + msg))
     if not ok:
@@ -805,6 +899,10 @@ def main():
                     help="monitor=只监控不清理(默认，最安全)；"
                          "per-round=每轮清空回包流（注意：回包流是多条 ST-* 共用的，"
                          "非独占环境别开）")
+    ap.add_argument("--clean-target", action="store_true",
+                    help="整场结束后清空目标流 ST-<id> 里的数据（XTRIM MAXLEN 0）。"
+                         "保留流本身和消费组 user_group，只删条目。"
+                         "⚠ 平台还没读走的报文（lag/未ACK）会被一起清掉，默认关闭")
     ap.add_argument("--rotate", action="store_true",
                     help="每轮轮换用例（按行号分段、末尾回绕），避免反复发同一批数据")
     ap.add_argument("--keep-round-stats", action="store_true",
@@ -993,9 +1091,12 @@ def main():
     _fc = _flow_baseline_codes(args) if args.flow else _flow_codes(args)
     if args.flow:
         _cli = _flow_codes(args)
+        _ncode = len(_table_col_values(
+            os.path.join(BASE_DIR, "data", "create.xlsx"), "Entrust_ContractCode"))
         log("业务流以 create.xlsx 为准: 合约=%s  止盈止损标的=%s  ExchangeNum=%s"
-            "（重生成的 modify/remove 表沿用它）"
-            % (_fc["contract"] or "（make_excel 默认）",
+            "（重生成的 modify 表按账号逐行沿用，remove 不带合约）"
+            % ((_fc["contract"] or "（make_excel 默认）")
+               + ((" 等 %d 个（多合约，逐行按表）" % _ncode) if _ncode > 1 else ""),
                _fc["target"] or "（make_excel 默认）",
                _fc["exchange"] or "（make_excel 默认）"))
         if ((_cli["contract"] and _cli["contract"] != _fc["contract"])
@@ -1009,6 +1110,10 @@ def main():
     if args.clean == "per-round":
         log("⚠ --clean per-round：会清空回包流 %s。该流是多条 ST-* 共用的，"
             "非独占环境请改用 monitor" % REPLY_STREAM)
+    if args.clean_target:
+        log("已启用 --clean-target：整场结束后会清空目标流 %s 的条目"
+            "（XTRIM MAXLEN 0，保留流和消费组 user_group）。"
+            "平台还没读走的报文会被一起清掉" % stream)
 
     # ---- 开跑前先看一眼目标流（解释性信息，不拦） ----
     xl0 = probe.xlen(stream)
@@ -1289,6 +1394,23 @@ def main():
         log("收到中断信号，提前结束...")
     finally:
         elapsed = time.time() - start_ts
+        # ---- 整场结束：按需清空目标流里的数据（默认关闭）----
+        clean_info = None
+        if args.clean_target:
+            xlen_before = probe.xlen(stream)
+            _, pd_c, lag_c = probe.group_state(stream)
+            log("清理目标流 %s（XTRIM MAXLEN 0，保留流和消费组）: "
+                "清空前 XLEN=%s 未ACK=%s lag=%s"
+                % (stream, xlen_before, pd_c, lag_c))
+            if pd_c or lag_c:
+                log("⚠ 清空前仍有未ACK/lag：平台还没处理完的报文会被一起清掉")
+            ok = probe.trim(stream)
+            xlen_after = probe.xlen(stream)
+            clean_info = {"stream": stream, "ok": bool(ok),
+                          "xlen_before": xlen_before,
+                          "xlen_after": xlen_after}
+            log("清理目标流 %s: %s（清空后 XLEN=%s）"
+                % (stream, "OK" if ok else "失败", xlen_after))
         # 业务流以表为准，汇总里要记【实际生效】的那套，而不是命令行传的
         _eff = _flow_baseline_codes(args) if args.flow else _flow_codes(args)
         summary = {
@@ -1308,6 +1430,8 @@ def main():
             "contract_code": _eff["contract"] or None,
             "codes_source": ("create.xlsx" if args.flow else "命令行/默认"),
             "clean_mode": args.clean,
+            "clean_target": bool(args.clean_target),
+            "target_cleanup": clean_info,
             "rotate": bool(args.rotate),
             # ---- 本轮实际生效的判据（事后复盘必须知道"用什么判的"）----
             "criteria": {

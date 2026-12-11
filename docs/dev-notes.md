@@ -383,6 +383,34 @@ seq_i += 1          # 不因换 CondType 而复位
 （如 `AccountType=-1` 应被平台拒），是破坏测试的本体。校验脚本的 J 组
 **只查 normal 行**，正是为了不把破坏用例误判成缺陷。
 
+### 3.2.4 多合约表：modify 要逐行沿用，代码字段必须出字符串
+
+**① modify 不能只有一个合约**（2026-12 发现）
+
+`--flow` 重生成 modify 表时，最早只给 `--contract-code`（标量，取自 create.xlsx
+第一行 normal）。表里每行合约不同（多合约）时，就变成 **create 发 A 合约、
+modify 改 B 合约** —— 平台若校验合约会回 `ErrID != 0`（回复率仍是 100%，
+不开 `--max-biz-fail -1` 看不出来）。
+
+修法：`make_excel.py --codes-from data/create.xlsx`（`soak_test.py` 在 flow 下
+自动传），按 `Account_FAccount` 把源表该行的全部 `*ContractCode` / `*StockCode` /
+`*ExchangeNum` **逐行**写进目标表；未命中账号 `[WARN]`，soak 判失败不继续发。
+`remove` 报文不带合约，不需要。
+
+> 别用 GUI 的「生成压测数据」重新生成 create：它只有单个 `--contract-code`，
+> 会把手工维护的多合约表整表覆盖掉。
+
+**② Excel 数字型代码必须转字符串**（2026-12 现场反馈：对面收不到）
+
+在 Excel 里直接敲 `10011473`，单元格是**数字**，openpyxl 读出来是 `int`，
+json 就成了 `"ContractCode":10011473`（没有引号）。现场平台按**字符串**解析
+这些字段，于是报文被丢弃。表里看起来完全正常，只有抓报文才看得出。
+
+修法：`interfaces/_common.py` 的 `to_typed()` 对 `*ContractCode` / `*StockCode`
+一律走 `_code_text()` 转字符串（`10011473.0` 也输出 `"10011473"`，不会变成
+`.0` 或科学计数法）；`ExchangeNum` 保持 `int`（平台就收数字）。
+手工改表时**不用**刻意去设"文本格式"，代码侧已兜住。
+
 ### 3.3 `--clean per-round` 在策略方向更危险
 
 `datahub_test` 每条 WT 有自己的回复流；策略方向的

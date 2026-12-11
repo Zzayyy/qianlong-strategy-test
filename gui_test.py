@@ -510,12 +510,17 @@ class MainWindow(QWidget):
             self.cp.set("test", "max", str(self.spin_max.value()))
             self.cp.set("test", "rate", str(self.spin_rate.value()))
             self.cp.set("test", "wait", str(self.spin_wait.value()))
+            self.cp.set("test", "chunk", str(self.spin_chunk.value()))
+            self.cp.set("test", "chunk_gap",
+                        "%g" % (self.spin_chunk_gap.value()
+                                if self.spin_chunk.value() > 0 else 0))
             self.cp.set("test", "interface",
                         ",".join(self.selected_interfaces()) or "create")
             self.cp.set("test", "type", self.combo_type.currentText())
             if not self.cp.has_section("gui"):
                 self.cp.add_section("gui")
             self.cp.set("gui", "stats_out", self.edit_stats_out.text().strip())
+            self.cp.set("gui", "excel_path", self.edit_excel.text().strip())
             # Mock 服务选项（纯偏好，无风险）
             if hasattr(self, "chk_svc_refecho"):
                 self.cp.set("gui", "svc_refecho",
@@ -577,6 +582,8 @@ class MainWindow(QWidget):
                             "%g" % self.spin_soak_midgap.value())
                 self.cp.set("gui", "soak_clean",
                             self.combo_soak_clean.currentData() or "monitor")
+                self.cp.set("gui", "soak_clean_target",
+                            "1" if self.chk_soak_clean_target.isChecked() else "0")
                 self.cp.set("gui", "soak_rotate",
                             "1" if self.chk_soak_rotate.isChecked() else "0")
                 self.cp.set("gui", "soak_keep",
@@ -1309,6 +1316,18 @@ class MainWindow(QWidget):
                                  "按时间跑：跑够这么多秒就停（优先于总条数）。0=不用")
         self.spin_rate = spin(0, 1000000, int(ini_get(cp, "test", "rate", "0") or 0), 100,
                               "全局限速 条/秒。0=不限速")
+        self.spin_chunk = spin(0, 1000000,
+                               int(float(ini_get(cp, "test", "chunk", "0") or 0)), 100,
+                               "分批发送：每发完 N 条，停顿「批间隔」秒再发下一批。\n"
+                               "0 = 不分批（默认）。\n"
+                               "例：N=100 + 间隔=10 => 每 100 条停 10 秒。\n"
+                               "命令行对应：<b>--chunk-size N</b>")
+        self.spin_chunk_gap = spin(0, 3600,
+                                   float(ini_get(cp, "test", "chunk_gap", "0") or 0), 90,
+                                   "批间隔秒数（配合「分批条数」）。\n"
+                                   "停顿是在这一批【真的发完】之后才开始，\n"
+                                   "不要求回包收齐（回包由读取线程持续处理）。\n"
+                                   "命令行对应：<b>--chunk-gap SEC</b>", dbl=True)
         self.spin_wait = spin(0, 3600, int(float(ini_get(cp, "test", "wait", "5") or 5)), 90,
                               "发完等回包的秒数（收齐或稳定后提前结束）")
         # 默认 0（关闭）：它是「额外真实报文」，默认开着 = 默认多发给真平台 20 条；
@@ -1377,6 +1396,22 @@ class MainWindow(QWidget):
         # 改筛选条件也要刷新提示（只是拼字符串，不读表）
         self.edit_cases.textChanged.connect(self._update_case_count)
 
+        # 用例表（--excel）：留空=按接口自动 data/<接口>.xlsx。
+        # ★ 专项表（单账号 create_single.xlsx 等）文件名不再是接口名，
+        #   必须在这里指定，否则默认表里没有这批数据。
+        self.edit_excel = QLineEdit("")
+        self.edit_excel.setText(ini_get(cp, "gui", "excel_path", "") or "")
+        self.edit_excel.setPlaceholderText(
+            "留空=自动 data/<接口>.xlsx；如 data/create_single.xlsx")
+        self.edit_excel.setToolTip(
+            "指定用例表（命令行 <b>--excel</b>）。留空 = 按勾选的接口自动选\n"
+            "data/<接口>.xlsx。\n"
+            "★ 只对【单个接口】生效：勾了多个接口时请留空（一表一结构）。\n"
+            "★ 稳定性测试（soak）不读本项：它按接口自己生成/轮换用例表。\n"
+            "单账号压测表：data/create_single.xlsx\n"
+            "  生成：python make_excel.py --interface create "
+            "--single-account 010100011301 --bulk-normal 1000")
+
         g.addWidget(flabel("用例类型", "--type"), r, 0)
         g.addWidget(self.combo_type, r, 1)
         g.addWidget(flabel("指定用例", "--cases"), r, 2)
@@ -1389,6 +1424,12 @@ class MainWindow(QWidget):
         self.lbl_cases.setStyleSheet("color:#555;")
         self.lbl_cases.setWordWrap(True)
         g.addWidget(self.lbl_cases, r, 0, 1, 4)
+        r += 1
+
+        g.addWidget(flabel("用例表", "--excel",
+                           "指定 Excel；留空=自动 data/<接口>.xlsx。\n"
+                           "★ 只对单个接口生效。"), r, 0)
+        g.addWidget(self.edit_excel, r, 1, 1, 3)
         r += 1
 
         # ==================== B. 规模与速率 ====================
@@ -1417,6 +1458,13 @@ class MainWindow(QWidget):
         g.addWidget(flabel("限速/秒", "--rate",
                            "全局限速 条/秒。0=不限速。命令行：--rate R"), r, 2)
         g.addWidget(self.spin_rate, r, 3)
+        r += 1
+        g.addWidget(flabel("分批条数", "--chunk-size",
+                           "每发完 N 条停顿「批间隔」秒再发下一批。0=不分批。"), r, 0)
+        g.addWidget(self.spin_chunk, r, 1)
+        g.addWidget(flabel("批间隔 s", "--chunk-gap",
+                           "每批之间停顿的秒数。例：分批 100 + 间隔 10"), r, 2)
+        g.addWidget(self.spin_chunk_gap, r, 3)
         r += 1
 
         # ==================== C. 回复处理 ====================
@@ -1564,7 +1612,8 @@ class MainWindow(QWidget):
             "⚠ 该流是多条 ST-* 共用的全局流（不同于 datahub 那边每条 WT 自己的回复流），"
             "非独占环境清理会干扰别人。只有在确认这个 Redis 上只有你在用、"
             "且回包流涨得太快时才开。\n"
-            "目标流 ST-<编号> 始终只监控、不清理（避免删掉平台还没读的报文）。")
+            "目标流 ST-<编号> 不受本项影响，是否清空由下面的"
+            "「结束后清空目标流」单独控制。")
 
         sp.addWidget(QLabel("轮间隔(秒)"), 2, 0)
         sp.addWidget(self.spin_soak_gap, 2, 1)
@@ -1617,6 +1666,22 @@ class MainWindow(QWidget):
             "避免跑一晚上堆出几千个文件。勾上则每轮都留（占空间，排查细粒度用）。")
         sp.addWidget(self.chk_soak_keep, 5, 0, 1, 4)
 
+        # ---- 整场结束清空目标流（默认关，避免误删平台还没读的报文）----
+        self.chk_soak_clean_target = QCheckBox(
+            "结束后清空目标流里的数据（XTRIM，保留流和消费组）")
+        self.chk_soak_clean_target.setChecked(
+            ini_get(self.cp, "gui", "soak_clean_target", "0") == "1")
+        self.chk_soak_clean_target.setToolTip(
+            "整场稳定性测试【跑完之后】对目标流 ST-<编号> 执行 XTRIM MAXLEN 0，\n"
+            "清掉里面堆积的报文，方便下一轮/下一天从干净状态开始。\n\n"
+            "· 只删条目，保留流本身和消费组 user_group —— 平台继续读不会 NOGROUP\n"
+            "  （不会用 DEL，DEL 连消费组一起删，平台可能再也读不了）\n"
+            "· 整场只清一次（不是每轮），业务流模式下同样可用\n"
+            "· ⚠ 清空前如果 lag/未ACK > 0，平台还没处理完的报文会被一起清掉，\n"
+            "  日志里会打印清空前的 XLEN/lag/未ACK，summary.json 也记了结果\n\n"
+            "默认关闭：只想观察趋势时不要开。")
+        sp.addWidget(self.chk_soak_clean_target, 6, 0, 1, 4)
+
         # ---- 异常阈值 ----
         note = QLabel(
             "⚠ 判异常用三类信号（回复率按用例类型自动分档）：\n"
@@ -1626,7 +1691,7 @@ class MainWindow(QWidget):
         note.setWordWrap(True)
         note.setStyleSheet("color:#a15c00; background:#fff8e6;"
                            " border:1px solid #f0d9a0; border-radius:3px; padding:4px;")
-        sp.addWidget(note, 6, 0, 1, 4)
+        sp.addWidget(note, 7, 0, 1, 4)
 
         self.spin_soak_minreply = QDoubleSpinBox()
         self.spin_soak_minreply.setRange(-1, 100)
@@ -1698,25 +1763,25 @@ class MainWindow(QWidget):
             "  光看回复率会把它判成「全绿」。\n\n"
             "失败原因会归类显示在日志/trend.csv 的「异常」列里。")
 
-        sp.addWidget(QLabel("lag 上限"), 7, 0)
-        sp.addWidget(self.spin_soak_maxlag, 7, 1)
-        sp.addWidget(QLabel("未ACK 上限"), 7, 2)
-        sp.addWidget(self.spin_soak_maxpend, 7, 3)
+        sp.addWidget(QLabel("lag 上限"), 8, 0)
+        sp.addWidget(self.spin_soak_maxlag, 8, 1)
+        sp.addWidget(QLabel("未ACK 上限"), 8, 2)
+        sp.addWidget(self.spin_soak_maxpend, 8, 3)
 
-        sp.addWidget(QLabel("回复率下限%"), 8, 0)
-        sp.addWidget(self.spin_soak_minreply, 8, 1)
-        sp.addWidget(QLabel("超时未回上限"), 8, 2)
-        sp.addWidget(self.spin_soak_maxtout, 8, 3)
+        sp.addWidget(QLabel("回复率下限%"), 9, 0)
+        sp.addWidget(self.spin_soak_minreply, 9, 1)
+        sp.addWidget(QLabel("超时未回上限"), 9, 2)
+        sp.addWidget(self.spin_soak_maxtout, 9, 3)
 
-        sp.addWidget(QLabel("在途上限"), 9, 0)
-        sp.addWidget(self.spin_soak_maxout, 9, 1)
-        sp.addWidget(QLabel("业务失败上限"), 9, 2)
-        sp.addWidget(self.spin_soak_maxbiz, 9, 3)
+        sp.addWidget(QLabel("在途上限"), 10, 0)
+        sp.addWidget(self.spin_soak_maxout, 10, 1)
+        sp.addWidget(QLabel("业务失败上限"), 10, 2)
+        sp.addWidget(self.spin_soak_maxbiz, 10, 3)
 
         self.lbl_soak_hint = QLabel("")
         self.lbl_soak_hint.setWordWrap(True)
         self.lbl_soak_hint.setStyleSheet("color:#666;")
-        sp.addWidget(self.lbl_soak_hint, 10, 0, 1, 4)
+        sp.addWidget(self.lbl_soak_hint, 11, 0, 1, 4)
 
         g.addWidget(self.soak_params, r, 0, 1, 4)
         r += 1
@@ -1734,6 +1799,7 @@ class MainWindow(QWidget):
         self.combo_soak_mode.currentIndexChanged.connect(self._sync_soak_mode)
         self.chk_soak.toggled.connect(self._sync_soak_visibility)
         self.chk_soak_flow.toggled.connect(self._sync_soak_flow)
+        self.chk_soak_clean_target.toggled.connect(self._update_soak_hint)
         # 中场停顿：勾选启用值框；值变了刷新提示
         self.chk_soak_midgap.toggled.connect(self._sync_soak_midgap)
         self.spin_soak_midgap.valueChanged.connect(self._update_soak_hint)
@@ -2161,6 +2227,9 @@ class MainWindow(QWidget):
             if mb == 0:
                 desc += "\n⚠ 未设「业务失败上限」：回包到了但业务被拒（如 ref already " \
                         "inserted）不会被判成异常"
+            if self.chk_soak_clean_target.isChecked():
+                desc += ("\n结束后会清空目标流 %s 的报文"
+                         "（XTRIM，保留流和消费组）" % self._stream_name())
             self.lbl_soak_hint.setText("将执行：" + desc)
         except Exception:
             pass
@@ -2206,6 +2275,9 @@ class MainWindow(QWidget):
             a += ["--mid-gap", "%g" % self.spin_soak_midgap.value()]
         a += ["--clean", "monitor" if flow
               else (self.combo_soak_clean.currentData() or "monitor")]
+        # 整场结束清空目标流（flow 下也允许：只在最后清，不影响 refs 抓取）
+        if self.chk_soak_clean_target.isChecked():
+            a += ["--clean-target"]
         if self.chk_soak_rotate.isChecked() and not flow:
             a += ["--rotate"]
         if self.chk_soak_keep.isChecked():
@@ -2284,6 +2356,10 @@ class MainWindow(QWidget):
             warn = ("\n⚠ 流处理选了「每轮清理回包流」：\n"
                     "   DataHub_reply_stream 是多条 ST-* 共用的全局流，\n"
                     "   非独占环境会清掉别人的回包。确认只有你在用再继续。\n")
+        if self.chk_soak_clean_target.isChecked():
+            warn += ("\n⚠ 勾了「结束后清空目标流」：跑完会 XTRIM 清掉 %s 里的报文，\n"
+                     "   平台还没读走的（lag/未ACK）也会一起没。\n"
+                     % self._stream_name())
         if flow:
             flow_desc = "create → modify → remove"
             if self.chk_soak_midgap.isChecked():
@@ -2302,11 +2378,14 @@ class MainWindow(QWidget):
                 "  结束条件  : %s\n"
                 "  每轮条数  : %d\n"
                 "  目标流    : %s\n"
+                "  结束后清理: %s\n"
                 "%s\n"
                 "它会持续往目标流写数据。确认继续？"
                 % ("业务流（create→modify→remove）" if flow else "单接口循环",
                    what, self.combo_type.currentText(), rounds_txt,
-                   self.spin_soak_batch.value(), self._stream_name(), warn)):
+                   self.spin_soak_batch.value(), self._stream_name(),
+                   ("清空目标流数据" if self.chk_soak_clean_target.isChecked()
+                    else "否（只监控）"), warn)):
             return
 
         if self.chk_autoclear.isChecked():
@@ -2988,6 +3067,33 @@ class MainWindow(QWidget):
     def _base_cmd(self, script):
         return [PYTHON, os.path.join(BASE_DIR, script)]
 
+    def _excel_override(self):
+        """界面上指定的用例表（留空=按接口自动 data/<接口>.xlsx）。"""
+        return self.edit_excel.text().strip()
+
+    def _excel_abs(self, path):
+        """把界面上的相对路径按 BASE_DIR 解析（子进程 cwd=BASE_DIR）。"""
+        return path if os.path.isabs(path) else os.path.join(BASE_DIR, path)
+
+    def _check_excel_override(self, names):
+        """校验「用例表」：只能单接口；文件必须存在。返回 False=已提示并应中止。"""
+        xls = self._excel_override()
+        if not xls:
+            return True
+        if len(names) > 1:
+            QMessageBox.warning(
+                self, "提示",
+                "「用例表」指定了 %s，只能勾选【一个】接口。\n\n"
+                "多个接口的报文结构不同，共用一个表会读错字段。\n"
+                "请留空（自动按接口选表）或只勾一个接口。"
+                % os.path.basename(xls))
+            return False
+        ap = self._excel_abs(xls)
+        if not os.path.exists(ap):
+            QMessageBox.warning(self, "找不到用例表", "指定的用例表不存在：\n%s" % ap)
+            return False
+        return True
+
     def _send_argv(self, iface, type_tag, preview=False):
         """组装 send_test.py 的参数。preview=True 时加 --no-send。"""
         a = self._base_cmd("send_test.py") + self._conn_args()
@@ -2998,10 +3104,16 @@ class MainWindow(QWidget):
         cases = self.edit_cases.text().strip()
         if cases:
             a += ["--cases", cases]
+        excel = self.edit_excel.text().strip()
+        if excel:
+            a += ["--excel", excel]
         if preview:
             return a + ["--no-send"]
         a += ["--workers", str(self.spin_workers.value())]
         a += ["--max", str(self.spin_max.value())]
+        a += ["--chunk-size", str(self.spin_chunk.value())]
+        if self.spin_chunk.value() > 0:
+            a += ["--chunk-gap", "%g" % self.spin_chunk_gap.value()]
         a += ["--wait", str(self.spin_wait.value())]
         if self.spin_seconds.value() > 0:
             a += ["--seconds", str(self.spin_seconds.value())]
@@ -3069,6 +3181,8 @@ class MainWindow(QWidget):
         if not names:
             QMessageBox.warning(self, "提示", "请先勾选至少一个接口")
             return
+        if not self._check_excel_override(names):
+            return
         if self.chk_autoclear.isChecked():
             self.clear_log("[提示] 日志已自动清空（勾了「每次发送前自动清空」）")
         t = self.combo_type.currentText()
@@ -3082,14 +3196,19 @@ class MainWindow(QWidget):
         if not names:
             QMessageBox.warning(self, "提示", "请先勾选至少一个接口")
             return
+        if not self._check_excel_override(names):
+            return
         if not self._confirm_conn():
             return
         if not self._confirm_force_live():
             return
         # 便宜的预检：只看 Excel 文件在不在（不读内容，零成本）。
         # 真正的条数统计交给 send_test.py 在子进程里做，界面不会卡。
-        missing = [n for n in names
-                   if CASES and not os.path.exists(CASES.default_excel(n))]
+        if self._excel_override():
+            missing = []          # 上面已经校验过指定表存在
+        else:
+            missing = [n for n in names
+                       if CASES and not os.path.exists(CASES.default_excel(n))]
         if missing:
             QMessageBox.warning(
                 self, "缺少用例表",

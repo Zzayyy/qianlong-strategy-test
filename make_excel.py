@@ -36,6 +36,12 @@ META_W = {"case_no": 12, "case_type": 16, "case_desc": 46, "expected": 34}
 # 自带 Ref 的接口（--ref-spec 只对这些生效）
 REF_INTERFACES = ("modify", "remove")
 
+# --codes-from 逐行继承的列：决定「这张单挂在哪个合约/交易所上」的字段。
+# ★ 业务流多合约：create 表里同一个批次可能每行不同合约，
+#   modify/remove 重生成时必须【逐行】跟 create 一致，
+#   否则会变成 create 发 A 合约、modify 改 B 合约（同一组业务流两种口径）。
+CODE_COL_SUFFIXES = ("ContractCode", "StockCode", "ExchangeNum")
+
 
 def list_interfaces():
     if not os.path.isdir(INTERFACES_DIR):
@@ -298,6 +304,179 @@ def load_ref_map(path):
     return out
 
 
+_CODES_CACHE = {}
+
+
+def load_codes_map(path):
+    """读源表（通常 create.xlsx）：{账号: {列名: 字面量}}，只收 code/交易所列。
+
+    ★ 用途：业务流的表里每行合约可以不同（多合约），modify/remove 每轮重生成时
+      必须【逐行】沿用该账号那张单的合约/交易所；--contract-code 只能给一个值，
+      会把多合约表压成单一合约（create 发 A、modify 改 B）。
+
+    账号列固定 Account_FAccount，只收 case_type=normal 的行。
+    同一账号出现多次时取第一行（flow 里一个账号一轮只造一张单）。
+    """
+    ap = os.path.abspath(path)
+    if not os.path.exists(ap):
+        raise ValueError("找不到 --codes-from 源表: %s" % path)
+    mt = os.path.getmtime(ap)
+    if _CODES_CACHE.get("path") == ap and _CODES_CACHE.get("mtime") == mt:
+        return _CODES_CACHE["map"]
+
+    from openpyxl import load_workbook
+    wb = load_workbook(ap, read_only=True, data_only=True)
+    try:
+        ws = wb.active
+        it = ws.iter_rows(values_only=True)
+        try:
+            header = next(it)
+        except StopIteration:
+            raise ValueError("--codes-from 源表为空: %s" % path)
+        keys = []
+        for h in header:
+            m = re.search(r"\(([A-Za-z_][A-Za-z0-9_]*)\)", str(h))
+            keys.append(m.group(1) if m else str(h).strip())
+        if "Account_FAccount" not in keys:
+            raise ValueError("--codes-from 源表缺 Account_FAccount 列: %s" % path)
+        fa_i = keys.index("Account_FAccount")
+        ti = keys.index("case_type") if "case_type" in keys else None
+        cis = [i for i, k in enumerate(keys) if k.endswith(CODE_COL_SUFFIXES)]
+        if not cis:
+            raise ValueError("--codes-from 源表没有任何 ContractCode/StockCode/"
+                             "ExchangeNum 列: %s" % path)
+
+        out = {}
+        for raw in it:
+            if raw is None or fa_i >= len(raw) or raw[fa_i] in (None, ""):
+                continue
+            if ti is not None and ti < len(raw):
+                t = str(raw[ti]).strip().lower()
+                if t and t != "normal":
+                    continue
+            acct = str(raw[fa_i]).strip()
+            vals = {}
+            for i in cis:
+                if i >= len(raw):
+                    continue
+                v = raw[i]
+                if v in (None, ""):
+                    continue
+                vals[keys[i]] = v
+            if vals and acct not in out:
+                out[acct] = vals
+    finally:
+        wb.close()
+
+    _CODES_CACHE.update({"path": ap, "mtime": mt, "map": out})
+    return out
+
+
+def apply_codes_map(rows, keys, type_i, codesmap):
+    """把源表里同账号的 code/交易所列逐行写进目标行（只改 normal 行）。
+
+    返回 (新 rows, 命中行数, 未命中行数)。
+    未命中的行保持生成时的值（调用方要报 warn，不能静默）。
+    """
+    want = [i for i, k in enumerate(keys) if k.endswith(CODE_COL_SUFFIXES)]
+    if not want:
+        return rows, 0, 0
+    if "Account_FAccount" not in keys:
+        raise ValueError("目标表缺 Account_FAccount 列，无法按账号沿用 --codes-from")
+    fa_i = keys.index("Account_FAccount")
+    out, hit, miss = [], 0, 0
+    for r in rows:
+        row = list(r)
+        is_normal = (isinstance(r, (list, tuple)) and len(r) == len(keys)
+                     and str(r[type_i]).strip().lower() == "normal")
+        if not is_normal:
+            out.append(tuple(row))
+            continue
+        src = codesmap.get(str(row[fa_i]).strip())
+        if not src:
+            miss += 1
+            out.append(tuple(row))
+            continue
+        for i in want:
+            if keys[i] in src:
+                row[i] = src[keys[i]]
+        hit += 1
+        out.append(tuple(row))
+    return out, hit, miss
+
+
+def build_single_account_rows(mod, count, account, source=""):
+    """从源表（默认 data/<接口>.xlsx）取 normal 行，账号统一改成 account。
+
+    ★ 其他字段【原样沿用源表的字面量】：合约代码、交易所、价格、Ref token
+      都不重新生成 —— 重新按接口模板生成会跟着默认行情代码/交易所变，
+      就不是"沿用现表"了。
+    ★ 必须同时重写 UniqueAccount（<FAccount>_<AccountType>_<AccAtt>）：
+      只改 FAccount 会被平台判"账号与唯一账号不一致"。
+    ★ 只取 normal 行（error/destroy 不要）；count=0 表示取全部 normal。
+    """
+    ap = os.path.abspath(source or os.path.join(DATA_DIR, "%s.xlsx" % mod.NAME))
+    if not os.path.exists(ap):
+        raise ValueError("找不到源表 %s\n       先生成完整表：python make_excel.py "
+                         "--interface %s" % (ap, mod.NAME))
+    account = str(account).strip()
+    if not account:
+        raise ValueError("账号为空")
+    want = int(count or 0)
+    if want < 0:
+        raise ValueError("条数不能为负")
+
+    from openpyxl import load_workbook
+    keys = [k for k, _ in mod.HEADERS]
+    real = getattr(mod, "REAL_ACCOUNT", {}) or {}
+    out = []
+    wb = load_workbook(ap, read_only=True, data_only=True)
+    try:
+        ws = wb.active
+        it = ws.iter_rows(values_only=True)
+        try:
+            header = next(it)
+        except StopIteration:
+            raise ValueError("源表为空: %s" % ap)
+        hkeys = []
+        for h in header:
+            m = re.search(r"\(([A-Za-z_][A-Za-z0-9_]*)\)", str(h))
+            hkeys.append(m.group(1) if m else str(h).strip())
+        hi = {k: i for i, k in enumerate(hkeys)}
+        ti = hi.get("case_type")
+        if "Account_FAccount" not in hi:
+            raise ValueError("源表缺 Account_FAccount 列: %s" % ap)
+
+        for raw in it:
+            if raw is None or all(v is None or str(v).strip() == "" for v in raw):
+                continue
+            if ti is not None and ti < len(raw):
+                t = str(raw[ti] or "").strip().lower()
+                if t and t != "normal":
+                    continue
+            rec = {hkeys[i]: ("" if raw[i] is None else raw[i])
+                   for i in range(min(len(hkeys), len(raw)))}
+            at = rec.get("Account_AccountType") or real.get("AccountType") or 7
+            aa = rec.get("Account_AccAtt") or real.get("AccAtt") or 6
+            rec["Account_FAccount"] = account
+            rec["UniqueAccount"] = "%s_%s_%s" % (account, at, aa)
+            out.append(rec)
+            if want and len(out) >= want:
+                break
+    finally:
+        wb.close()
+
+    if not out:
+        raise ValueError("源表 %s 里没有 normal 行" % ap)
+    if want and len(out) < want:
+        raise ValueError("源表只有 %d 条 normal，不够 %d 条（%s）"
+                         % (len(out), want, ap))
+    for i, rec in enumerate(out, 1):
+        rec["case_desc"] = "单账号%s（第 %d/%d 条）" % (account, i, len(out))
+    rows = [tuple(rec.get(k, "") for k in keys) for rec in out]
+    return rows, ap
+
+
 def apply_ref_map(rows, fa_i, ref_i, refmap):
     """把行内账号对应的【真实 Ref】写进单号列；未命中保留原 token。"""
     out = []
@@ -324,7 +503,8 @@ def apply_ref_map(rows, fa_i, ref_i, refmap):
 
 def build_one(name, ref_spec="", bulk_normal=0, bulk_start=0, ref_seq=1,
               ref_map="", codes_file="", cond_mix="", accounts=100,
-              trigger="broken", exchange=0, ref_start=1, plan_out=""):
+              trigger="broken", exchange=0, ref_start=1, plan_out="",
+              codes_from="", single_account="", out_name=""):
     mod = load_interface(name)
     rows = list(mod.ROWS)
     keys = [k for k, _ in mod.HEADERS]
@@ -335,6 +515,34 @@ def build_one(name, ref_spec="", bulk_normal=0, bulk_start=0, ref_seq=1,
     if codes_file and (bulk_normal or ref_spec):
         sys.exit("[FAIL] --codes-file 与 --bulk-normal / --ref-spec 互斥，"
                  "三选一")
+
+    # ---- 单账号：沿用现表字段，只把账号换成一个（输出到另一个文件）----
+    # ★ 绝不覆盖源表（data/create.xlsx 是业务流的基准表，改它会影响
+    #   modify/remove 的 --codes-from 与整条业务流）。
+    if single_account:
+        if ref_spec or codes_file:
+            sys.exit("[FAIL] --single-account 与 --ref-spec / --codes-file 互斥")
+        acct = str(single_account).strip()
+        if not re.fullmatch(r"\d{12}", acct):
+            print("[WARN] 账号 %r 不是 12 位数字，请确认是有效云单账号" % acct)
+        src = os.path.join(DATA_DIR, "%s.xlsx" % mod.NAME)
+        out_base = out_name.strip() or ("%s_single" % mod.NAME)
+        out = os.path.join(DATA_DIR, "%s.xlsx" % out_base)
+        if os.path.abspath(out) == os.path.abspath(src):
+            sys.exit("[FAIL] 输出文件名与源表相同（会覆盖 %s），"
+                     "请用 --out-name 换个名字" % os.path.basename(src))
+        try:
+            new_rows, src_used = build_single_account_rows(
+                mod, bulk_normal, acct, source=src)
+        except ValueError as e:
+            sys.exit("[FAIL] %s --single-account: %s" % (name, e))
+        os.makedirs(DATA_DIR, exist_ok=True)
+        actual = write_excel(mod, new_rows, out)
+        print("[OK] %s -> %s  共 %d 条（全 normal）  账号=%s"
+              % (name, actual or out, len(new_rows), acct))
+        print("     字段沿用源表 %s（源表未改动）"
+              % os.path.basename(src_used))
+        return actual or out
 
     def _drop_normal(src):
         """去掉原表里手写的 normal 行（error/destroy 全部保留）。"""
@@ -422,6 +630,29 @@ def build_one(name, ref_spec="", bulk_normal=0, bulk_start=0, ref_seq=1,
             print("[OK] %s: normal 段替换为 %d 行，引用第 %d~%d 号"
                   % (name, len(extra), start, start + len(extra) - 1))
 
+    # ---- 多合约：逐行沿用源表（create.xlsx）里该账号那张单的合约/交易所 ----
+    # ★ 放在所有生成步骤之后、写文件之前：不管 normal 段是 --bulk-normal、
+    #   --ref-spec 还是 --codes-file 生成的，都按账号覆盖成源表里的字面量。
+    # ★ create 自己就是源表，跳过（--interface all 时其余接口照常继承）。
+    if codes_from and mod.NAME != "create":
+        try:
+            cmap = load_codes_map(codes_from)
+        except ValueError as e:
+            sys.exit("[FAIL] %s --codes-from: %s" % (name, e))
+        if not cmap:
+            sys.exit("[FAIL] %s --codes-from %s 里没有可用的 账号->code"
+                     % (name, codes_from))
+        try:
+            rows, hit, miss = apply_codes_map(rows, keys, type_i, cmap)
+        except ValueError as e:
+            sys.exit("[FAIL] %s --codes-from: %s" % (name, e))
+        if hit:
+            print("[OK] %s: 已从 %s 逐行沿用合约/交易所（命中 %d 行）"
+                  % (name, os.path.basename(codes_from), hit))
+        if miss:
+            print("[WARN] %s: %d 行账号在 %s 里找不到，这些行仍用生成的默认 code"
+                  % (name, miss, os.path.basename(codes_from)))
+
     os.makedirs(DATA_DIR, exist_ok=True)
     out = os.path.join(DATA_DIR, "%s.xlsx" % mod.NAME)
     actual = write_excel(mod, rows, out)
@@ -480,6 +711,21 @@ def main():
     ap.add_argument("--plan-out", default="",
                     help="配合 --codes-file：把每条的 code/CondType/账号/触发值"
                          "写成 csv，便于发之前人工过目")
+    ap.add_argument("--codes-from", default="",
+                    help="★业务流多合约：按账号逐行沿用源表（通常 data/create.xlsx）里"
+                         "的合约/交易所列（ContractCode/StockCode/ExchangeNum）。"
+                         "仅对 modify/remove 等下游接口生效（create 自己就是源表）。"
+                         "例：--interface modify --bulk-normal 500 "
+                         "--ref-map out/xxx_refs.json --codes-from data/create.xlsx")
+    # ---- 单账号压测表（不改源表，输出到另一个文件）----
+    ap.add_argument("--single-account", default="", metavar="ACCOUNT",
+                    help="★单账号表：取源表 data/<接口>.xlsx 的 normal 行，"
+                         "账号统一改成 ACCOUNT（如 010100011301），"
+                         "其他字段原样沿用。条数用 --bulk-normal N（0=全部）。"
+                         "输出 data/<接口>_single.xlsx，不会覆盖源表。")
+    ap.add_argument("--out-name", default="",
+                    help="配合 --single-account：输出文件名（不含 .xlsx），"
+                         "默认 <接口>_single")
     # 行情代码每天都在换，做成参数就不必改源码（GUI 里有输入框）
     ap.add_argument("--contract-code", default="",
                     help="行情合约代码（Entrust/CondPrice/CondPercent/CondTime/"
@@ -563,7 +809,8 @@ def main():
                   codes_file=args.codes_file, cond_mix=args.cond_mix,
                   accounts=args.accounts, trigger=args.trigger,
                   exchange=args.exchange, ref_start=args.ref_start,
-                  plan_out=args.plan_out)
+                  plan_out=args.plan_out, codes_from=args.codes_from,
+                  single_account=args.single_account, out_name=args.out_name)
 
 
 if __name__ == "__main__":

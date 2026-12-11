@@ -56,7 +56,8 @@
 | `--ref-map` | 空 | ★**推荐**：读 `send_test` 落盘的 `refs.json` 回填**真实单号** |
 | `--ref-seq` | 1 | 备选：靠行序对齐时用，当天已建过 N 张就填 N+1 |
 | `--ref-spec` | 空 | **仅 modify/remove**：按单号区间生成引用行，如 `7,100` |
-| `--contract-code` | 环境变量/内置默认 | **行情合约代码**（每天都换）。写进 `Entrust.ContractCode`、`CfgExceedPrice.StockCode`、`CondPrice/CondPercent/CondTime.ContractCode`；modify 还会覆盖 `CondLoss/CondProfit` |
+| `--codes-from` | 空 | ★**多合约**：按账号逐行沿用源表（通常 `data/create.xlsx`）里的 `ContractCode`/`StockCode`/`ExchangeNum`。仅对 modify/remove 生效（create 自己就是源表）。业务流里由 soak 自动传，不用手填 |
+| `--contract-code` | 环境变量/内置默认 | **行情合约代码**（每天都换）。写进 `Entrust.ContractCode`、`CfgExceedPrice.StockCode`、`CondPrice/CondPercent/CondTime.ContractCode`；modify 还会覆盖 `CondLoss/CondProfit`。⚠ 只能给一个值；多合约表用 `--codes-from`（它优先，未命中账号才回落到这个值） |
 | `--target-stock-code` | 环境变量/内置默认 | 止盈止损**标的代码**，写进 `CondTargetLoss/CondTargetProfit.StockCode`（**仅 modify**；create 里是 `510050`） |
 | `--codes-file` | 空 | ★**仅 create**：按行情 code 列表生成，**一个 code 一条条件单**。与 `--bulk-normal`/`--ref-spec` 互斥 |
 | `--cond-mix` | 空 | 配合 `--codes-file`：CondType 配比，如 `1:200,2:600,3:400,4:400,5:400`（合计=总条数） |
@@ -73,6 +74,9 @@
 > 业务流模式下 soak 每轮都会重生成 `modify`/`remove` 表，其合约/交易所
 > **取自 `create.xlsx` 里已有的字面量**（以表为准），所以三个阶段不会用两套口径，
 > 也不会因为你改了 GUI/命令行的代码就把这张表重生成掉。
+> 表里**每行合约不同**（多合约）时，soak 会给 modify 传 `--codes-from create.xlsx`：
+> modify 表按账号**逐行**沿用 create 那张单的全部 `*ContractCode` / `*StockCode` /
+> `*ExchangeNum`（不会压成第一行那个值）；remove 报文不带合约，无需处理。
 
 用法与数据规则见 [guide.md](guide.md) 第 6 节。
 
@@ -153,7 +157,7 @@ python send_test.py --host 192.168.1.137 --db 0 --assign-id 1 --type normal --ma
 | 参数 | 默认 | 说明 |
 |---|---|---|
 | `--interface` | 空 | 接口名（**单接口模式必填**；`--flow` 时忽略） |
-| `--flow` | 关 | **业务流模式**：一组 = `create → modify → remove` 各 `--batch` 条，循环跑。每轮 modify/remove 表用本轮 create 回包抓到的真实单号重新生成 |
+| `--flow` | 关 | **业务流模式**：一组 = `create → modify → remove` 各 `--batch` 条，循环跑。每轮 modify/remove 表用本轮 create 回包抓到的真实单号重新生成；合约/交易所按账号**逐行**沿用 `create.xlsx`（多合约表也支持） |
 | `--type` | `normal` | 用例类型，**同时决定回复率的默认档位**（见下）。`--flow` 只能配 `normal` |
 | `--assign-id` / `--stream` | 必填其一 | 目标流 `ST-<id>` / 直接指定流名 |
 | `--hours` | 8.0 | 总时长（小时） |
@@ -163,10 +167,11 @@ python send_test.py --host 192.168.1.137 --db 0 --assign-id 1 --type normal --ma
 | `--mid-gap` | 0.0 | **业务流中场停顿秒**：把一组改成 `create → modify → 停 N 秒 → remove`。停顿期间不碰 Redis，计入本组耗时。⚠ 只在 `--flow` 下有效，单接口模式传了会直接拒绝 |
 | `--rotate` | 关 | 每轮换一批用例（按**本类型的行号**分段，末尾回绕）。⚠ 与 `--flow` 互斥 |
 | `--clean` | `monitor` | `monitor`=只监控；`per-round`=每轮清回包流（⚠ 该流是多条 `ST-*` 共用，非独占环境别开；`--flow` 只允许 `monitor`） |
+| `--clean-target` | 关 | **整场结束后**清空目标流 `ST-<id>` 里的条目（`XTRIM MAXLEN 0`，保留流和消费组 `user_group`）。⚠ 平台还没读走的报文（lag/未ACK）会被一起清掉；清空前后 XLEN 与结果会写进 `soak.log` / `summary.json` |
 | `--keep-round-stats` | 关 | 保留每轮 stats（默认只留异常轮） |
 | `--round-timeout` | 600 | 单轮最长秒数，防卡死 |
 | `--soak-out` | `out/soak` | 输出根目录 |
-| `--contract-code` | 空 | **行情合约代码**（兜底值）。★业务流**以 `data/create.xlsx` 里的 `Entrust_ContractCode` 为准**：`create`/每轮重生成的 `modify`/`remove` 都用表里这个值发；本参数只在表不存在或行数不足、必须重新生成时才生效，不会因为跟表不一致就覆盖表 |
+| `--contract-code` | 空 | **行情合约代码**（兜底值）。★业务流**以 `data/create.xlsx` 里的 `Entrust_ContractCode` 为准**：create 逐行按表发；每轮重生成的 `modify` 按**账号逐行**沿用整行的合约/交易所（多合约表也不会被压成一个值）；`remove` 报文不带合约。本参数只在表不存在或行数不足、必须重新生成时生效，不会因为跟表不一致就覆盖表 |
 | `--target-stock-code` | 空 | 止盈止损**标的代码**，同上传给 `make_excel`（兜底值） |
 | `--exchange` | 0 | 交易所 1=沪 2=深（兜底值）。★业务流同样**以表里的 `Entrust_ExchangeNum` 为准**，本参数只在表缺失/行数不足重生成时生效；单接口模式不重生成表，传了无效 |
 

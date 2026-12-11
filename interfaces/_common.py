@@ -211,13 +211,21 @@ def make_ref(n=1):
 
 
 def to_typed(leaf, v):
-    """按字段名转 int / bool；转不了保留原值（这本身就是一种破坏）。"""
+    """按字段名转 int / bool；转不了保留原值（这本身就是一种破坏）。
+
+    ★ 例外：合约/标的代码（*ContractCode / *StockCode）一律出【字符串】，
+      不按 Excel 的数字型走。原因：现场平台按字符串解析这些字段，
+      Excel 里直接敲 10011473 会被存成数字，openpyxl 读出来是 int，
+      json 就成了 "ContractCode":10011473 —— 对面收不到。
+    """
     v = expand(v)
     if v is None or isinstance(v, (dict, list, bool)):
         return v
     s = str(v).strip()
     if s == "":
         return ""
+    if leaf.endswith(("ContractCode", "StockCode")):
+        return _code_text(v)
     if leaf in BOOL_LEAVES:
         if s.lower() in ("true", "1", "yes"):
             return True
@@ -230,6 +238,24 @@ def to_typed(leaf, v):
         except (ValueError, TypeError):
             return s
     return v
+
+
+def _code_text(v):
+    """把 Excel 的数字型代码转成字符串，且不出现 .0 / 科学计数法。
+
+    10011473 (int)      -> "10011473"
+    10011473.0 (float)  -> "10011473"      （不能变成 "10011473.0"）
+    字符串原样返回（保持 token/畸形值不变）
+    """
+    if isinstance(v, str):
+        return v
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        if v.is_integer():
+            return str(int(v))
+        return ("%.10f" % v).rstrip("0").rstrip(".")
+    return str(v)
 
 
 def is_blank(v):

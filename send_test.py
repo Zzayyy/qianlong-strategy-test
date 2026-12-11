@@ -97,7 +97,7 @@ class Sender(object):
     def __init__(self, kw, stream, cases, workers=4, max_count=0, rate=0,
                  quiet=False, logger=None, wait=5.0, no_reply=False,
                  reply_stream="", auto_reply_stream=True, timeout_expire=30.0,
-                 stats_interval=1.0, label=""):
+                 stats_interval=1.0, label="", chunk_size=0, chunk_gap=0.0):
         self.kw = kw
         self.stream = stream
         self.cases = cases
@@ -112,12 +112,18 @@ class Sender(object):
         self.auto_reply_stream = auto_reply_stream
         self.timeout_expire = float(timeout_expire)
         self.label = label
+        # 分批发送：每 chunk_size 条发完停顿 chunk_gap 秒（0=不分批）
+        self.chunk_size = max(0, int(chunk_size or 0))
+        self.chunk_gap = max(0.0, float(chunk_gap or 0.0))
 
         self.perf = PS.PerfCollector(interval=stats_interval, label=label)
         self.stop = threading.Event()
         self._q = queue.Queue()
         self._sent_lock = threading.Lock()
         self._sent = 0
+        # 已处理完（发出或失败）的条数：分批停顿靠它判断"这一批真的发完了"
+        self._done = 0
+        self._done_lock = threading.Lock()
         self.req_seq = 0
         self._req_lock = threading.Lock()
         self._threads = []
@@ -264,14 +270,42 @@ class Sender(object):
         return path
 
     # ------------------------------------------------------------ 发送
+    def _wait_batch_done(self, target):
+        """等已塞进队列的 target 条全部处理完（发出或失败）。
+
+        ★ 必须等"真的发完"再停顿：只 sleep 的话 worker 队列里还有积压，
+          实际发出去的节奏就不是"每 N 条停一次"了。
+        """
+        while not self.stop.is_set():
+            with self._done_lock:
+                if self._done >= target:
+                    return
+            time.sleep(0.02)
+
     def _producer(self):
-        """按需循环复用用例，塞进队列。"""
+        """按需循环复用用例，塞进队列。
+
+        --chunk-size N + --chunk-gap S：每 N 条发完停顿 S 秒再发下一批。
+        """
         n = 0
         total = self.max_count
-        closed = 0
+        chunk = self.chunk_size
+        gap = self.chunk_gap
         while not self.stop.is_set():
             if total and n >= total:
                 break
+            if chunk and gap and n and n % chunk == 0:
+                self._wait_batch_done(n)
+                if self.stop.is_set():
+                    break
+                if self.logger:
+                    self.logger.write("分批发送：已完成 %d 条，停顿 %.1fs"
+                                      % (n, gap), force=True)
+                end = time.time() + gap
+                while time.time() < end and not self.stop.is_set():
+                    time.sleep(0.1)
+                if self.stop.is_set():
+                    break
             try:
                 self._q.put(self.cases[n % len(self.cases)], timeout=0.5)
                 n += 1
@@ -329,6 +363,9 @@ class Sender(object):
                     pass
                 conn = None
                 time.sleep(0.2)
+            # 记"这一条处理完了"（成功/失败都算），分批停顿用它判断一批是否发完
+            with self._done_lock:
+                self._done += 1
 
         try:
             if conn:
@@ -657,6 +694,12 @@ def build_parser(cp):
                          "小于用例数=只发前 N 条；大于用例数=循环复用凑够 N 条")
     ap.add_argument("--rate", type=float, default=None, help="全局限速 条/秒，0=不限")
     ap.add_argument("--wait", type=float, default=None, help="发完等回包秒数")
+    ap.add_argument("--chunk-size", type=int, default=None, metavar="N",
+                    help="分批发送：每发完 N 条停顿 --chunk-gap 秒再发下一批"
+                         "（0=不分批，默认）")
+    ap.add_argument("--chunk-gap", type=float, default=None, metavar="SEC",
+                    help="批间隔秒数（配合 --chunk-size）。"
+                         "例：--chunk-size 100 --chunk-gap 10 = 每 100 条停 10 秒")
     ap.add_argument("--seconds", type=float, default=0,
                     help="按时间跑：跑够这么多秒就停（优先于 --max）")
 
@@ -705,6 +748,12 @@ def main():
 
     kw = cfgmod.redis_kwargs(cp, a)
     interface = g("interface", "test", "interface")
+    if a.excel and a.interface is None:
+        # 显式给了表却没给 --interface：按文件名推断（create_single.xlsx -> create）。
+        # 否则会沿用 config 里上一次的接口，用错接口定义解报文（静默发错结构）。
+        inferred = XL.infer_interface(a.excel)
+        if inferred:
+            interface = inferred
     type_tag = g("type", "test", "type")
     # 用户显式给了 --cases 但没给 --type 时，自动放宽到 all：
     # 否则 --cases C201（destroy 用例）会被默认的 type=normal 过滤成 0 条，
@@ -715,6 +764,16 @@ def main():
     max_count = int(g("max", "test", "max"))
     rate = float(g("rate", "test", "rate"))
     wait = float(g("wait", "test", "wait"))
+    chunk_size = int(float(g("chunk_size", "test", "chunk") or 0))
+    chunk_gap = float(g("chunk_gap", "test", "chunk_gap") or 0)
+    if chunk_size < 0:
+        raise SystemExit("[FAIL] --chunk-size 不能为负: %d" % chunk_size)
+    if chunk_gap < 0:
+        raise SystemExit("[FAIL] --chunk-gap 不能为负: %g" % chunk_gap)
+    if chunk_gap > 0 and chunk_size <= 0:
+        print("[WARN] 给了批间隔 %gs 但没给 --chunk-size，已忽略"
+              "（例：--chunk-size 100 --chunk-gap 10）" % chunk_gap)
+        chunk_gap = 0.0
 
     assign_id = a.assign_id if a.assign_id is not None else int(
         cfgmod.get(cp, "strategy", "assign_id"))
@@ -728,7 +787,8 @@ def main():
     # max_cases 提前终止：只要 --max 小且没按编号筛，就没必要读完整表
     early = max_count if (max_count and not a.cases) else 0
     pool = XL.load_cases(excel, want_types=want, cases_spec=a.cases,
-                         max_cases=early, quiet=bool(a.quiet))
+                         max_cases=early, quiet=bool(a.quiet),
+                         interface=interface)
 
     if not pool:
         msg = ("没有匹配的用例：excel=%s type=%s interface=%s cases=%r\n"
@@ -815,6 +875,11 @@ def main():
     logger.write("并发=%d  总数=%s  限速=%s 条/秒  等回包=%.1fs  seconds=%.1f"
                  % (workers, _total_desc, rate or "不限", wait, a.seconds),
                  force=True)
+    if chunk_size > 0:
+        logger.write("分批发送：每 %d 条发完停顿 %gs%s"
+                     % (chunk_size, chunk_gap,
+                        "" if chunk_gap > 0 else "（gap=0，实际不分批）"),
+                     force=True)
 
     # 确保流和消费组存在（策略平台 Mock 会建；这里兜底，且保证 XLEN 可查）
     try:
@@ -846,7 +911,7 @@ def main():
         rate=rate, quiet=bool(a.quiet), logger=logger, wait=wait,
         no_reply=a.no_reply, reply_stream=a.reply_stream,
         timeout_expire=a.reply_timeout, stats_interval=a.stats_interval,
-        label=label)
+        label=label, chunk_size=chunk_size, chunk_gap=chunk_gap)
 
     t0 = time.time()
     if a.seconds and a.seconds > 0:

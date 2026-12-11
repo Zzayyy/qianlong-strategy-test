@@ -134,11 +134,32 @@ def _spec_hits(no, row_no, singles, ranges):
     return False
 
 
-def load_cases(excel, want_types=None, cases_spec="", max_cases=0, quiet=False):
+def infer_interface(excel):
+    """从表文件名推断接口名：create.xlsx -> create，create_single.xlsx -> create。
+
+    专项表（单账号/多合约等）文件名不再是接口名，靠这个前缀匹配兜住；
+    推断不出返回 ""（调用方应要求显式 --interface）。
+    """
+    base = os.path.splitext(os.path.basename(excel))[0]
+    names = list_interfaces()
+    if base in names:
+        return base
+    for n in sorted(names, key=len, reverse=True):
+        if base.startswith(n + "_"):
+            return n
+    return ""
+
+
+def load_cases(excel, want_types=None, cases_spec="", max_cases=0, quiet=False,
+               interface=""):
     """读 Excel，返回 [(case_no, case_type, case_desc, payload_text, row_no), ...]
 
     max_cases > 0 时读够就停（提前终止，避免万行表白读）。
     cases_spec 写了但一条都没命中 -> 直接报错退出（绝不静默发全表）。
+
+    interface 显式指定用哪个接口定义解析报文；留空则按文件名推断
+    （data/create.xlsx -> create）。★ 单账号/专项表文件名不再是接口名
+    （如 data/create_single.xlsx），必须由调用方传 --interface 指定。
     """
     try:
         from openpyxl import load_workbook
@@ -157,7 +178,8 @@ def load_cases(excel, want_types=None, cases_spec="", max_cases=0, quiet=False):
     # 只有纯数字行号条件才启用提前终止；带字母前缀必须全读
     row_stop = row_stop_of_spec(cases_spec) if cases_spec else 0
 
-    mod = load_interface(os.path.splitext(os.path.basename(excel))[0])
+    mod = load_interface(interface or infer_interface(excel) or
+                         os.path.splitext(os.path.basename(excel))[0])
 
     wb = load_workbook(excel, read_only=True, data_only=True)
     try:
