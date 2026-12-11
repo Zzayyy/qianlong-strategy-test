@@ -46,6 +46,7 @@ from PySide6.QtWidgets import (
 )
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(BASE_DIR, "data")
 OUT_DIR = os.path.join(BASE_DIR, "out")
 PERF_DIR = os.path.join(OUT_DIR, "performance")
 LOG_DIR = os.path.join(OUT_DIR, "logs")
@@ -56,6 +57,64 @@ PYTHON = sys.executable
 MAX_LOG_LINES = 4000
 
 sys.path.insert(0, BASE_DIR)
+
+
+class ExcelCombo(QComboBox):
+    """「用例表」下拉框：列出 data/*.xlsx，选空 = 按接口自动。
+
+    · 可编辑：也能直接输入任意路径（如别人发的表）
+    · 每次展开时重扫 data/，刚生成的新表（create_single.xlsx 等）立刻可选
+    · 选中项的真实值存在 itemData 里：选「自动」时 current_path() 返回 ""
+      （不能直接读 currentText()，否则会把说明文字当成路径）
+    """
+
+    def __init__(self, data_dir, parent=None):
+        super(ExcelCombo, self).__init__(parent)
+        self._data_dir = data_dir
+        self.setEditable(True)
+        self.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.reload_choices()
+
+    def current_path(self):
+        """当前选中的表路径；"自动" 返回 ""。
+
+        ★ 用户手输时 currentIndex 可能还停在原项上，这时要认输入框里的文字，
+          不能盲目取 itemData（否则输入的内容会被下拉项的值吞掉）。
+        """
+        idx = self.currentIndex()
+        txt = self.currentText().strip()
+        if idx >= 0 and txt == self.itemText(idx):
+            d = self.currentData()
+            return d.strip() if isinstance(d, str) else txt
+        return txt
+
+    def reload_choices(self):
+        """重扫 data/*.xlsx；保留当前选择/手输内容。"""
+        cur = self.current_path()
+        self.blockSignals(True)
+        self.clear()
+        self.addItem("自动：按接口选 data/<接口>.xlsx", "")
+        try:
+            files = sorted(
+                f for f in os.listdir(self._data_dir)
+                if f.lower().endswith(".xlsx") and not f.startswith("~$"))
+        except OSError:
+            files = []
+        for f in files:
+            self.addItem("data/" + f, "data/" + f)
+        # 手工输入的路径：只有像 xlsx 路径才保留为候选项
+        if cur and cur.lower().endswith(".xlsx") and self.findData(cur) < 0:
+            self.insertItem(1, cur, cur)
+        idx = self.findData(cur) if cur else 0
+        self.setCurrentIndex(idx if idx >= 0 else 0)
+        self.blockSignals(False)
+
+    def showPopup(self):
+        # 展开前刷新：CLI 刚生成的表不用重启 GUI 就能选到
+        self.reload_choices()
+        super(ExcelCombo, self).showPopup()
 
 
 def _try_import_cases():
@@ -520,7 +579,7 @@ class MainWindow(QWidget):
             if not self.cp.has_section("gui"):
                 self.cp.add_section("gui")
             self.cp.set("gui", "stats_out", self.edit_stats_out.text().strip())
-            self.cp.set("gui", "excel_path", self.edit_excel.text().strip())
+            self.cp.set("gui", "excel_path", self.edit_excel.current_path())
             # Mock 服务选项（纯偏好，无风险）
             if hasattr(self, "chk_svc_refecho"):
                 self.cp.set("gui", "svc_refecho",
@@ -1266,6 +1325,11 @@ class MainWindow(QWidget):
                                  % "，".join(parts) if parts else "生成结束")
         except Exception:
             self.lbl_gen.setText("生成结束（退出码 %s）" % rc)
+        # 新生成的表要立刻出现在「用例表」下拉里
+        try:
+            self.edit_excel.reload_choices()
+        except Exception:
+            pass
         self._update_case_count()
 
     def _box_send(self):
@@ -1399,18 +1463,27 @@ class MainWindow(QWidget):
         # 用例表（--excel）：留空=按接口自动 data/<接口>.xlsx。
         # ★ 专项表（单账号 create_single.xlsx 等）文件名不再是接口名，
         #   必须在这里指定，否则默认表里没有这批数据。
-        self.edit_excel = QLineEdit("")
-        self.edit_excel.setText(ini_get(cp, "gui", "excel_path", "") or "")
-        self.edit_excel.setPlaceholderText(
-            "留空=自动 data/<接口>.xlsx；如 data/create_single.xlsx")
+        self.edit_excel = ExcelCombo(DATA_DIR)
+        self.edit_excel.setMinimumWidth(260)
+        self.edit_excel.lineEdit().setPlaceholderText(
+            "自动=按接口选 data/<接口>.xlsx；也可直接输入路径")
         self.edit_excel.setToolTip(
-            "指定用例表（命令行 <b>--excel</b>）。留空 = 按勾选的接口自动选\n"
-            "data/<接口>.xlsx。\n"
-            "★ 只对【单个接口】生效：勾了多个接口时请留空（一表一结构）。\n"
+            "指定用例表（命令行 <b>--excel</b>）。\n"
+            "下拉列出 data/ 下所有 xlsx；选「自动」= 按勾选的接口\n"
+            "选 data/<接口>.xlsx。✎ 也可以直接输入任意路径。\n"
+            "★ 只对【单个接口】生效：勾了多个接口时必须选「自动」（一表一结构）。\n"
             "★ 稳定性测试（soak）不读本项：它按接口自己生成/轮换用例表。\n"
             "单账号压测表：data/create_single.xlsx\n"
             "  生成：python make_excel.py --interface create "
             "--single-account 010100011301 --bulk-normal 1000")
+        _saved_excel = ini_get(cp, "gui", "excel_path", "") or ""
+        if _saved_excel:
+            _i = self.edit_excel.findData(_saved_excel)
+            if _i >= 0:
+                self.edit_excel.setCurrentIndex(_i)
+            else:
+                self.edit_excel.setEditText(_saved_excel)
+        self.guard.install(self.edit_excel)
 
         g.addWidget(flabel("用例类型", "--type"), r, 0)
         g.addWidget(self.combo_type, r, 1)
@@ -3069,7 +3142,7 @@ class MainWindow(QWidget):
 
     def _excel_override(self):
         """界面上指定的用例表（留空=按接口自动 data/<接口>.xlsx）。"""
-        return self.edit_excel.text().strip()
+        return self.edit_excel.current_path()
 
     def _excel_abs(self, path):
         """把界面上的相对路径按 BASE_DIR 解析（子进程 cwd=BASE_DIR）。"""
@@ -3104,7 +3177,7 @@ class MainWindow(QWidget):
         cases = self.edit_cases.text().strip()
         if cases:
             a += ["--cases", cases]
-        excel = self.edit_excel.text().strip()
+        excel = self.edit_excel.current_path()
         if excel:
             a += ["--excel", excel]
         if preview:
